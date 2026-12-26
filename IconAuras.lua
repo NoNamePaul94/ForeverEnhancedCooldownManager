@@ -180,13 +180,13 @@ end
 -- while the rest of the bar still shows their times (A:Apply). Its count of
 -- the debuff's ticks goes with them (Counted, below), as that count shows
 -- only while the time does.
-local function IDs(bar, icon)
-    if not icon or not icon:IsShown() then return nil end
-    if icon.kind ~= "spell" and icon.kind ~= "rank" then return nil end
-    if ns.CooldownOnly(bar.key, icon.name) then return nil end
-    local entry = ns.Spells:Find(icon.name)
+local function IDs(bar, item)
+    if not item or not item.name then return nil end
+    if item.kind ~= "spell" and item.kind ~= "rank" then return nil end
+    if ns.CooldownOnly(bar.key, item.name) then return nil end
+    local entry = ns.Spells:Find(item.name)
     local set, sorted = {}, {}
-    for _, id in ipairs(entry and entry.ids or ns.Spells:AuraIDs(icon.spellID)) do
+    for _, id in ipairs(entry and entry.ids or ns.Spells:AuraIDs(item.spellID)) do
         if type(id) == "number" and not set[id] then
             set[id] = true
             sorted[#sorted + 1] = id
@@ -195,6 +195,36 @@ local function IDs(bar, icon)
     if #sorted == 0 then return nil end
     table.sort(sorted)
     return set, sorted
+end
+
+-- Every spell this bar can show: the shown icons now, and with Swap with my
+-- form every other form's list too (ns.SwapLists), each name once, so a
+-- change of form in a fight already has its secure aura slots set up.
+local function BarSpells(bar)
+    local list, seen = {}, {}
+    for i = 1, bar.count or 0 do
+        local icon = bar.icons[i]
+        if icon and icon:IsShown() and icon.name and not seen[icon.name] then
+            seen[icon.name] = true
+            list[#list + 1] = { name = icon.name, kind = icon.kind, spellID = icon.spellID }
+        end
+    end
+    if ns.Swaps and ns.Swaps(bar.key) and ns.SwapLists then
+        for _, each in ipairs(ns.SwapLists(bar.key)) do
+            for _, name in ipairs(each.list) do
+                if not seen[name] then
+                    local entry = ns.Spells:Find(name)
+                    if entry and not entry.hand and not entry.trinket
+                        and (entry.kind == "spell" or entry.kind == "rank")
+                        and ns.Spells:ForMe(name, bar.key) then
+                        seen[name] = true
+                        list[#list + 1] = { name = name, kind = entry.kind, spellID = entry.spellID }
+                    end
+                end
+            end
+        end
+    end
+    return list
 end
 
 -- Count ticks -------------------------------------------------------------------------
@@ -217,16 +247,15 @@ local TARGET = SIDES[2] -- (the debuff side)
 -- its debuff's spell IDs (as IDs gives them, and joined for comparing).
 local function Counted(bar)
     local counted, seen, B = {}, {}, ns.Bars
-    for i = 1, bar.count or 0 do
-        local icon = bar.icons[i]
-        local pace = icon and not seen[icon.name] and B:CountsTicks(bar.key, icon.name) and B:TickPace(icon.name)
+    for _, item in ipairs(BarSpells(bar)) do
+        local pace = not seen[item.name] and B:CountsTicks(bar.key, item.name) and B:TickPace(item.name)
         local ids, sorted
         -- (None for an icon ticked Cooldown only: IDs gives it no spells, so
         -- it gets no count slot either.)
-        if pace then ids, sorted = IDs(bar, icon) end
+        if pace then ids, sorted = IDs(bar, item) end
         if ids then
-            seen[icon.name] = true
-            counted[#counted + 1] = { name = icon.name, pace = pace, ids = ids, sorted = table.concat(sorted, ",") }
+            seen[item.name] = true
+            counted[#counted + 1] = { name = item.name, pace = pace, ids = ids, sorted = table.concat(sorted, ",") }
         end
     end
     return counted
@@ -315,8 +344,10 @@ local function PlaceTicks(bar, data)
             anchor:SetPoint("CENTER", UIParent, "BOTTOMLEFT", AWAY, AWAY)
         end
         -- Its numbers sized for the icon it sits over (its own size, else the
-        -- bar's; by its shorter side, Icon height).
-        local pace, size = target and slot.pace or nil, ns.IconFace(data, target and target.size or base)
+        -- bar's; by its shorter side, Icon height). Configured for every
+        -- active slot out of combat so form-swapped spells already count in a fight.
+        local iconSize = target and target.size or (slot.name and ns.IconSizeFor(bar.key, slot.name, base)) or base
+        local pace, size = slot.name and slot.pace or nil, ns.IconFace(data, iconSize)
         local drawn = pace and (pace .. ":" .. size) or ""
         if slot.ticks and fight then
             if slot.drawn ~= drawn then bar.auraPending = true end
@@ -362,7 +393,7 @@ local function Place(bar, data)
         -- (settings per spell), else the bar's.
         -- (Icon height: its art cropped to the icon's shape, its numbers by
         -- the icon's shorter side.)
-        local size = target and target.size or base
+        local size = target and target.size or (name and ns.IconSizeFor(bar.key, name, base)) or base
         local face, ratio = ns.IconFace(data, size), ns.IconRatio(data, size)
         anchor:ClearAllPoints()
         if target then
@@ -404,16 +435,17 @@ function A:Apply(bar)
     end
     bar.auraPending = nil
     local on = self:On(bar) and ns.Bars:Enabled()
-    local wanted = on and bar.count or 0
+    local spells = on and BarSpells(bar) or {}
+    local wanted = #spells
     for i = 1, wanted do Anchor(bar, i) end
     for i, _ in ipairs(bar.auraAnchors) do
-        local icon = i <= wanted and bar.icons[i] or nil
+        local item = i <= wanted and spells[i] or nil
         local ids, sorted
-        if icon then ids, sorted = IDs(bar, icon) end
-        local signature = ids and (icon.name .. ":" .. table.concat(sorted, ",")) or ""
+        if item then ids, sorted = IDs(bar, item) end
+        local signature = ids and (item.name .. ":" .. table.concat(sorted, ",")) or ""
         if bar.auraApplied[i] ~= signature then
             bar.auraApplied[i] = signature
-            bar.auraNames[i] = ids and icon.name or nil
+            bar.auraNames[i] = ids and item.name or nil
             for _, side in ipairs(SIDES) do
                 local container, key = bar.auraContainers[side.key], side.key .. i
                 if ids then
@@ -485,12 +517,11 @@ end
 local function Wanted(bar)
     local wanted, seen = {}, {}
     if not (A:GlowsOn(bar) and ns.Bars:Enabled()) then return wanted end
-    for i = 1, bar.count or 0 do
-        local icon = bar.icons[i]
-        local light = icon and icon:IsShown() and (icon.kind == "spell" or icon.kind == "rank") and LitBy(icon.spellID)
-        if light and not seen[icon.name] then
-            seen[icon.name] = true
-            wanted[#wanted + 1] = { name = icon.name, procs = light.procs }
+    for _, item in ipairs(BarSpells(bar)) do
+        local light = (item.kind == "spell" or item.kind == "rank") and LitBy(item.spellID)
+        if light and not seen[item.name] then
+            seen[item.name] = true
+            wanted[#wanted + 1] = { name = item.name, procs = light.procs }
         end
     end
     return wanted
@@ -602,7 +633,7 @@ local function PlaceGlows(bar)
             anchor:SetSize(1, 1)
             anchor:SetPoint("CENTER", UIParent, "BOTTOMLEFT", AWAY, AWAY)
         end
-        local active, size = slot.active, target and target.size or base
+        local active, size = slot.active, target and target.size or (slot.name and ns.IconSizeFor(bar.key, slot.name, base)) or base
         local high = ns.IconHeight(bar.data, size)
         if active and fight then
             if Stale(active, size, high, proc) then bar.glowPending = true end
